@@ -2,6 +2,7 @@
 
 #include "fountresultmodel.hpp"
 
+#include <qhash.h>
 #include <qlocalsocket.h>
 #include <qobject.h>
 #include <qqmlengine.h>
@@ -90,10 +91,16 @@ private slots:
     void onReconnectTimer();
 
 private:
+    struct PendingRequest {
+        RpcMethod method = RpcMethod::Ping;
+        QString entryId; // Used to correlate failed Exec RPC errors back to an entry ID
+    };
+
     static QString resolveDefaultSocketPath();
-    void sendFrame(const QByteArray& frame);
+    qint64 allocateRequestId(RpcMethod method, const QString& entryId = {});
+    void sendLine(const QByteArray& line);
     void sendSearchRequest();
-    void handleDaemonMessage(const DaemonResponse& msg);
+    void handleRpcResponse(const DecodedRpcResponse& response, const std::optional<PendingRequest>& pending);
     void scheduleReconnect();
     void trySpawnDaemon();
 
@@ -113,6 +120,10 @@ private:
     bool m_manualDisconnect = false;
     bool m_spawnAttempted = false;
     int m_reconnectDelayMs = 250;
+
+    qint64 m_nextRequestId = 1;
+    qint64 m_latestSearchId = 0;
+    QHash<qint64, PendingRequest> m_pendingRequests;
     QByteArray m_readBuffer;
 };
 

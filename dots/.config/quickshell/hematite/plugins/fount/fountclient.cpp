@@ -1,10 +1,8 @@
 #include "fountclient.hpp"
-#include "bincode.hpp"
+#include "jsonrpc.hpp"
 
 #include <qdir.h>
-#include <qendian.h>
 #include <qfileinfo.h>
-#include <qloggingcategory.h>
 #include <qprocess.h>
 #include <qstandardpaths.h>
 
@@ -172,6 +170,12 @@ FountResultModel* FountClient::results() const {
     return m_results;
 }
 
+qint64 FountClient::allocateRequestId(RpcMethod method, const QString& entryId) {
+    const qint64 id = m_nextRequestId++;
+    m_pendingRequests.insert(id, PendingRequest{ method, entryId });
+    return id;
+}
+
 void FountClient::search(const QString& query) {
     if (m_query != query) {
         m_query = query;
@@ -200,7 +204,8 @@ void FountClient::launch(const QString& id, bool execute) {
         emit daemonError(QStringLiteral("Cannot launch '%1': not connected to fount-daemon").arg(id));
         return;
     }
-    sendFrame(encodeExecFrame(id, execute));
+    const qint64 reqId = allocateRequestId(RpcMethod::Exec, id);
+    sendLine(encodeExecRequest(reqId, id, execute));
 }
 
 void FountClient::launchIndex(int index, bool execute) {
@@ -214,14 +219,16 @@ void FountClient::reload() {
     if (!isConnected()) {
         return;
     }
-    sendFrame(encodeReloadFrame());
+    const qint64 reqId = allocateRequestId(RpcMethod::Reload);
+    sendLine(encodeReloadRequest(reqId));
 }
 
 void FountClient::ping() {
     if (!isConnected()) {
         return;
     }
-    sendFrame(encodePingFrame());
+    const qint64 reqId = allocateRequestId(RpcMethod::Ping);
+    sendLine(encodePingRequest(reqId));
 }
 
 void FountClient::connectToDaemon() {
@@ -234,6 +241,8 @@ void FountClient::connectToDaemon() {
     }
 
     m_readBuffer.clear();
+    m_pendingRequests.clear();
+    m_latestSearchId = 0;
     m_socket.connectToServer(m_socketPath, QIODevice::ReadWrite);
 }
 
@@ -241,6 +250,8 @@ void FountClient::disconnectFromDaemon() {
     m_manualDisconnect = true;
     m_reconnectTimer.stop();
     m_readBuffer.clear();
+    m_pendingRequests.clear();
+    m_latestSearchId = 0;
     if (m_socket.state() != QLocalSocket::UnconnectedState) {
         m_socket.disconnectFromServer();
     }
@@ -251,6 +262,8 @@ void FountClient::onSocketConnected() {
     m_reconnectDelayMs = 250;
     m_spawnAttempted = false;
     m_readBuffer.clear();
+    m_pendingRequests.clear();
+    m_latestSearchId = 0;
 
     emit connectedChanged();
 
@@ -261,6 +274,8 @@ void FountClient::onSocketConnected() {
 
 void FountClient::onSocketDisconnected() {
     m_readBuffer.clear();
+    m_pendingRequests.clear();
+    m_latestSearchId = 0;
     emit connectedChanged();
 
     if (m_autoReconnect && !m_manualDisconnect) {
@@ -323,64 +338,83 @@ void FountClient::trySpawnDaemon() {
     }
 }
 
-void FountClient::sendFrame(const QByteArray& frame) {
+void FountClient::sendLine(const QByteArray& line) {
     if (!isConnected()) {
         return;
     }
-    m_socket.write(frame);
+    m_socket.write(line);
     m_socket.flush();
 }
 
 void FountClient::sendSearchRequest() {
-    sendFrame(encodeSearchFrame(m_query, static_cast<quint32>(m_limit)));
+    const qint64 reqId = allocateRequestId(RpcMethod::Search);
+    m_latestSearchId = reqId;
+    sendLine(encodeSearchRequest(reqId, m_query, static_cast<quint32>(m_limit)));
 }
 
 void FountClient::onSocketReadyRead() {
     m_readBuffer.append(m_socket.readAll());
 
-    while (m_readBuffer.size() >= static_cast<qsizetype>(sizeof(quint32))) {
-        const quint32 frameLen = qFromBigEndian<quint32>(
-            reinterpret_cast<const uchar*>(m_readBuffer.constData())
-        );
+    while (true) {
+        const qsizetype newlineIdx = m_readBuffer.indexOf('\n');
+        if (newlineIdx == -1) {
+            if (m_readBuffer.size() > kMaxLineSize) {
+                emit daemonError(QStringLiteral("NDJSON line exceeds maximum allowed size (%1 bytes)")
+                                     .arg(kMaxLineSize));
+                m_readBuffer.clear();
+                m_socket.abort();
+            }
+            break;
+        }
 
-        if (static_cast<qsizetype>(frameLen) > kMaxFrameSize) {
-            emit daemonError(QStringLiteral("Frame size %1 exceeds maximum allowed (%2)")
-                                 .arg(frameLen)
-                                 .arg(kMaxFrameSize));
+        if (newlineIdx > kMaxLineSize) {
+            emit daemonError(QStringLiteral("NDJSON line exceeds maximum allowed size (%1 bytes)")
+                                 .arg(kMaxLineSize));
             m_readBuffer.clear();
             m_socket.abort();
             return;
         }
 
-        const qsizetype totalFrameBytes = static_cast<qsizetype>(sizeof(quint32)) + static_cast<qsizetype>(frameLen);
-        if (m_readBuffer.size() < totalFrameBytes) {
-            // Wait for remaining payload bytes
-            break;
-        }
+        const QByteArray rawLine = m_readBuffer.left(newlineIdx).trimmed();
+        m_readBuffer.remove(0, newlineIdx + 1);
 
-        const QByteArrayView payloadView(
-            m_readBuffer.constData() + sizeof(quint32),
-            static_cast<qsizetype>(frameLen)
-        );
-
-        QString decodeErr;
-        const std::optional<DaemonResponse> decoded = decodeDaemonMessage(payloadView, &decodeErr);
-        m_readBuffer.remove(0, totalFrameBytes);
-
-        if (!decoded.has_value()) {
-            emit daemonError(QStringLiteral("Bincode decode error: %1").arg(decodeErr));
+        if (rawLine.isEmpty()) {
             continue;
         }
 
-        handleDaemonMessage(*decoded);
+        std::optional<PendingRequest> pending;
+        std::optional<RpcMethod> expectedMethod;
+        if (const std::optional<qint64> respId = peekRpcResponseId(rawLine)) {
+            const auto it = m_pendingRequests.find(*respId);
+            if (it != m_pendingRequests.end()) {
+                pending = it.value();
+                expectedMethod = pending->method;
+                m_pendingRequests.erase(it);
+            }
+        }
+
+        QString decodeErr;
+        const std::optional<DecodedRpcResponse> decoded = decodeRpcResponse(rawLine, expectedMethod, &decodeErr);
+        if (!decoded.has_value()) {
+            emit daemonError(QStringLiteral("JSON-RPC decode error: %1").arg(decodeErr));
+            continue;
+        }
+
+        handleRpcResponse(*decoded, pending);
     }
 }
 
-void FountClient::handleDaemonMessage(const DaemonResponse& msg) {
-    std::visit([this](const auto& payload) {
+void FountClient::handleRpcResponse(
+    const DecodedRpcResponse& response,
+    const std::optional<PendingRequest>& pending
+) {
+    std::visit([this, &response, &pending](const auto& payload) {
         using T = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<T, ResultsPayload>) {
-            // Only apply if it matches current query (or if current query trimmed matches)
+            // Ignore superseded search responses when rapid keystrokes are in flight
+            if (response.id.has_value() && m_latestSearchId > 0 && *response.id < m_latestSearchId) {
+                return;
+            }
             const int count = static_cast<int>(payload.items.size());
             m_results->setItems(payload.items);
             emit resultsReceived(payload.query, count);
@@ -394,10 +428,15 @@ void FountClient::handleDaemonMessage(const DaemonResponse& msg) {
             sendSearchRequest();
         } else if constexpr (std::is_same_v<T, PongPayload>) {
             emit pongReceived();
-        } else if constexpr (std::is_same_v<T, ErrorPayload>) {
-            emit daemonError(payload.message);
+        } else if constexpr (std::is_same_v<T, RpcErrorPayload>) {
+            if (pending.has_value() && pending->method == RpcMethod::Exec) {
+                emit launched(pending->entryId, false, payload.message);
+            }
+            emit daemonError(QStringLiteral("JSON-RPC error %1: %2")
+                                 .arg(payload.code)
+                                 .arg(payload.message));
         }
-    }, msg);
+    }, response.payload);
 }
 
 } // namespace hematite::fount

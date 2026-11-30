@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bincode.hpp"
+#include "jsonrpc.hpp"
 
 #include <qabstractitemmodel.h>
 #include <qqmlengine.h>

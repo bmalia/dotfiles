@@ -2,7 +2,7 @@ qt_add_qml_module(fount
     URI Hematite.Fount
     VERSION 1.0
     SOURCES
-        bincode.cpp bincode.hpp
+        jsonrpc.cpp jsonrpc.hpp
         fountresultmodel.cpp fountresultmodel.hpp
         fountclient.cpp fountclient.hpp
 )
